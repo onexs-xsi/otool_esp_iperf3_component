@@ -1,3 +1,9 @@
+/*
+ * SPDX-FileCopyrightText: 2024-2025 onexs-xsi
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
 #include "otool_iperf3.h"
 #include "otool_iperf3_internal.h"
 
@@ -9,10 +15,6 @@
 #include "sdkconfig.h"
 
 static const char *TAG = "iperf3";
-
-/* 客户端任务栈和优先级 */
-#define IPERF3_CLIENT_TASK_STACK    (8 * 1024)
-#define IPERF3_CLIENT_TASK_PRIO     5
 
 typedef struct {
     bool running;
@@ -27,14 +29,6 @@ static otool_iperf3_runtime_t s_runtime = {
     .state = OTOOL_IPERF3_STATE_IDLE,
     .session_id = 0,
     .client_ctx = NULL,
-};
-
-static const char *s_pending_features[] = {
-    "Add iperf3 server execution engine",
-    "IPv6 support",
-    "JSON output",
-    "Console command integration",
-    "Compatibility shim for current project iperf2-style entrypoints",
 };
 
 static bool otool_iperf3_mode_is_client(otool_iperf3_mode_t mode)
@@ -274,18 +268,4 @@ const char *otool_iperf3_state_to_string(otool_iperf3_state_t state)
         default:
             return "unknown";
     }
-}
-
-size_t otool_iperf3_get_pending_feature_count(void)
-{
-    return sizeof(s_pending_features) / sizeof(s_pending_features[0]);
-}
-
-const char *otool_iperf3_get_pending_feature(size_t index)
-{
-    if (index >= otool_iperf3_get_pending_feature_count()) {
-        return NULL;
-    }
-
-    return s_pending_features[index];
 }

@@ -1,4 +1,10 @@
 /*
+ * SPDX-FileCopyrightText: 2024-2025 onexs-xsi
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
  * otool_iperf3_client.c
  *
  * iperf3 客户端执行引擎。
@@ -20,10 +26,6 @@
 #include "freertos/task.h"
 
 static const char *TAG = "iperf3_cli";
-
-/* 客户端任务栈大小 */
-#define IPERF3_CLIENT_TASK_STACK    (8 * 1024)
-#define IPERF3_CLIENT_TASK_PRIO     5
 
 /* ---- 上下文管理 ---- */
 
@@ -236,7 +238,7 @@ esp_err_t iperf3_udp_client_run(iperf3_client_ctx_t *ctx)
 
     ctx->start_time_us = iperf3_time_us();
     ctx->last_report_time_us = ctx->start_time_us;
-    ctx->udp_packet_count = 0;
+    ctx->udp_seq = 0;
 
     uint64_t interval_bytes = 0;
     uint32_t interval_idx = 0;
@@ -262,12 +264,12 @@ esp_err_t iperf3_udp_client_run(iperf3_client_ctx_t *ctx)
             continue;
         }
 
-        ctx->udp_packet_count++;
+        ctx->udp_seq++;
 
         /* 填写 UDP 包头：sec(4) + usec(4) + pcount(4) */
         uint32_t sec = htonl((uint32_t)(now_us / 1000000));
         uint32_t usec = htonl((uint32_t)(now_us % 1000000));
-        uint32_t pcount = htonl(ctx->udp_packet_count);
+        uint32_t pcount = htonl(ctx->udp_seq);
 
         memcpy(ctx->send_buf + 0, &sec, 4);
         memcpy(ctx->send_buf + 4, &usec, 4);
@@ -405,6 +407,10 @@ static esp_err_t iperf3_client_run_protocol(iperf3_client_ctx_t *ctx)
             ESP_LOGI(TAG, "State: IPERF_DONE (unexpected from server)");
             done = true;
             break;
+
+        case IPERF3_SERVER_TERMINATE:
+            ESP_LOGW(TAG, "Server terminated connection");
+            return ESP_ERR_INVALID_STATE;
 
         case IPERF3_ACCESS_DENIED:
             ESP_LOGE(TAG, "Server access denied (busy)");

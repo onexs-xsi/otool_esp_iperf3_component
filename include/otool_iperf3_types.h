@@ -1,3 +1,9 @@
+/*
+ * SPDX-FileCopyrightText: 2024-2025 onexs-xsi
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 
 #include <stdbool.h>
@@ -24,13 +30,6 @@ typedef enum {
     OTOOL_IPERF3_STATE_STOPPING,
 } otool_iperf3_state_t;
 
-typedef struct {
-    uint32_t interval_start_sec;
-    uint32_t interval_end_sec;
-    uint64_t interval_bytes;
-    uint64_t total_bytes;
-} otool_iperf3_report_t;
-
 typedef void (*otool_iperf3_state_callback_t)(otool_iperf3_session_id_t session_id,
                                               otool_iperf3_state_t state,
                                               void *user_ctx);
@@ -39,7 +38,6 @@ typedef struct {
     otool_iperf3_mode_t mode;
     const char *server_ip;
     uint16_t port;
-    uint16_t bind_port;
     uint32_t duration_sec;
     uint32_t report_interval_sec;
     uint32_t buffer_len;

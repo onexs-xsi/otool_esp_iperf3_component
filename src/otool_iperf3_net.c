@@ -1,4 +1,10 @@
 /*
+ * SPDX-FileCopyrightText: 2024-2025 onexs-xsi
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
  * otool_iperf3_net.c
  *
  * iperf3 网络 I/O 工具函数与协议层实现。

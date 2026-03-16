@@ -1,3 +1,9 @@
+/*
+ * SPDX-FileCopyrightText: 2024-2025 onexs-xsi
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
 #pragma once
 
 #include "esp_err.h"
@@ -22,10 +28,6 @@ otool_iperf3_state_t otool_iperf3_get_state(void);
 const char *otool_iperf3_mode_to_string(otool_iperf3_mode_t mode);
 
 const char *otool_iperf3_state_to_string(otool_iperf3_state_t state);
-
-size_t otool_iperf3_get_pending_feature_count(void);
-
-const char *otool_iperf3_get_pending_feature(size_t index);
 
 #ifdef __cplusplus
 }

@@ -1,4 +1,10 @@
 /*
+ * SPDX-FileCopyrightText: 2024-2025 onexs-xsi
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
  * otool_iperf3_internal.h
  *
  * iperf3 客户端引擎内部头文件，定义协议常量、运行时上下文和内部接口。
@@ -23,10 +29,13 @@ extern "C" {
 
 /* iperf3 协议常量 */
 #define IPERF3_COOKIE_SIZE          37
-#define IPERF3_DEFAULT_PORT         5201
 #define IPERF3_CTRL_RECV_TIMEOUT_MS 10000
 #define IPERF3_CONNECT_TIMEOUT_MS   5000
 #define IPERF3_JSON_BUF_SIZE        2048
+
+/* 客户端任务配置 */
+#define IPERF3_CLIENT_TASK_STACK    (8 * 1024)
+#define IPERF3_CLIENT_TASK_PRIO     5
 
 /* iperf3 协议状态码（与 upstream 一致） */
 #define IPERF3_TEST_START       1
@@ -38,29 +47,18 @@ extern "C" {
 #define IPERF3_CLIENT_TERMINATE 12
 #define IPERF3_EXCHANGE_RESULTS 13
 #define IPERF3_DISPLAY_RESULTS  14
-#define IPERF3_IPERF_START      15
 #define IPERF3_IPERF_DONE       16
 #define IPERF3_ACCESS_DENIED    (-1)
 #define IPERF3_SERVER_ERROR     (-2)
 
-/* UDP 握手魔数 */
-#define IPERF3_UDP_CONNECT_MSG      0x36373839  /* "6789" */
-#define IPERF3_UDP_CONNECT_REPLY    0x39383736  /* "9876" */
-#define IPERF3_UDP_CONNECT_REPLY_LEGACY 987654321
+/* UDP 握手魔数（小端字节序，无需 htonl） */
+#define IPERF3_UDP_CONNECT_MSG          0x36373839u /* "6789" */
+#define IPERF3_UDP_CONNECT_REPLY        0x39383736u /* "9876" */
+#define IPERF3_UDP_CONNECT_REPLY_LEGACY 987654321u
 
-/* 默认参数 */
-#define IPERF3_DEFAULT_TCP_BLKSIZE  (128 * 1024)
+/* 默认块大小 */
+#define IPERF3_DEFAULT_TCP_BLKSIZE  (16 * 1024)   /* ESP 内存约束上限 */
 #define IPERF3_DEFAULT_UDP_BLKSIZE  1460
-
-/* 周期报告统计 */
-typedef struct {
-    uint64_t bytes_sent;
-    uint64_t bytes_received;
-    uint32_t packets_sent;
-    uint32_t packets_lost;
-    uint32_t packets_ooo;
-    double jitter;
-} iperf3_interval_stats_t;
 
 /* 客户端运行时上下文 */
 typedef struct {
@@ -94,7 +92,7 @@ typedef struct {
     int64_t last_report_time_us;
 
     /* UDP 专用 */
-    uint32_t udp_packet_count;
+    uint32_t udp_seq;       /* 发包序列号，写入 UDP 包头 pcount 字段 */
     double udp_jitter;
     uint32_t udp_lost;
     uint32_t udp_ooo;
