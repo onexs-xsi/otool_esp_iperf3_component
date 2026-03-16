@@ -46,6 +46,7 @@ extern "C" {
 /* UDP 握手魔数 */
 #define IPERF3_UDP_CONNECT_MSG      0x36373839  /* "6789" */
 #define IPERF3_UDP_CONNECT_REPLY    0x39383736  /* "9876" */
+#define IPERF3_UDP_CONNECT_REPLY_LEGACY 987654321
 
 /* 默认参数 */
 #define IPERF3_DEFAULT_TCP_BLKSIZE  (128 * 1024)

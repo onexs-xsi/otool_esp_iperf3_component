@@ -426,36 +426,90 @@ esp_err_t iperf3_stream_connect(iperf3_client_ctx_t *ctx)
     if (!is_udp) {
         int opt = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+            ESP_LOGE(TAG, "TCP connect() failed: errno %d", errno);
+            close(fd);
+            return ESP_FAIL;
+        }
     }
 
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        ESP_LOGE(TAG, "data connect() failed: errno %d", errno);
-        close(fd);
-        return ESP_FAIL;
-    }
-
-    /* 发送 cookie 以关联到控制通道 */
+    /* 认证数据流 */
     if (is_udp) {
-        /* UDP：发送连接消息 */
-        uint32_t connect_msg = htonl(IPERF3_UDP_CONNECT_MSG);
-        if (send(fd, &connect_msg, sizeof(connect_msg), 0) != sizeof(connect_msg)) {
-            ESP_LOGE(TAG, "UDP connect msg send failed");
+        /* UDP：先不 connect，使用 sendto/recvfrom 完成握手
+         * 这样可以接收来自服务端任意网卡的回复（多网卡场景） */
+        uint32_t connect_msg = IPERF3_UDP_CONNECT_MSG;
+
+        ESP_LOGI(TAG, "Sending UDP connect msg to %s:%u", ctx->config.server_ip, ctx->config.port);
+        if (sendto(fd, &connect_msg, sizeof(connect_msg), 0,
+                   (struct sockaddr *)&addr, sizeof(addr)) != sizeof(connect_msg)) {
+            ESP_LOGE(TAG, "UDP connect msg sendto failed: errno %d", errno);
             close(fd);
             return ESP_FAIL;
         }
 
-        /* 等待回复 */
+        /* 设置接收超时，等待服务端回复 UDP_CONNECT_REPLY */
+        struct timeval tv;
+        tv.tv_sec = IPERF3_CONNECT_TIMEOUT_MS / 1000;
+        tv.tv_usec = (IPERF3_CONNECT_TIMEOUT_MS % 1000) * 1000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        /* 循环接收，跳过可能乱序到达的非回复报文 */
         uint32_t reply = 0;
-        int r = iperf3_nread(fd, &reply, sizeof(reply), IPERF3_CONNECT_TIMEOUT_MS);
-        if (r != (int)sizeof(reply)) {
-            ESP_LOGE(TAG, "UDP connect reply timeout");
-            close(fd);
-            return ESP_FAIL;
+        struct sockaddr_in from_addr;
+        socklen_t from_len = sizeof(from_addr);
+        int retry_count = 0;
+        bool got_reply = false;
+
+        while (retry_count < 3 && !got_reply) {
+            int sz = recvfrom(fd, &reply, sizeof(reply), 0,
+                             (struct sockaddr *)&from_addr, &from_len);
+            if (sz < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    /* 超时，重试发送 */
+                    retry_count++;
+                    ESP_LOGW(TAG, "UDP connect recv timeout (attempt %d/3), retrying send...", retry_count);
+                    sendto(fd, &connect_msg, sizeof(connect_msg), 0,
+                           (struct sockaddr *)&addr, sizeof(addr));
+                    continue;
+                }
+                ESP_LOGE(TAG, "UDP connect recvfrom failed: errno %d", errno);
+                close(fd);
+                return ESP_FAIL;
+            }
+            if (sz == 0) {
+                ESP_LOGW(TAG, "UDP recvfrom returned 0");
+                break;
+            }
+
+            char from_ip[16];
+            inet_ntop(AF_INET, &from_addr.sin_addr, from_ip, sizeof(from_ip));
+            ESP_LOGI(TAG, "UDP connect recv: sz=%d, reply=0x%08lx, from=%s:%u",
+                     sz, (unsigned long)reply, from_ip, ntohs(from_addr.sin_port));
+
+            if (reply == IPERF3_UDP_CONNECT_REPLY || reply == IPERF3_UDP_CONNECT_REPLY_LEGACY) {
+                ESP_LOGI(TAG, "Got valid UDP connect reply from %s:%u", from_ip, ntohs(from_addr.sin_port));
+                /* 现在 connect 到实际回复的服务端地址，后续使用 send/recv */
+                if (connect(fd, (struct sockaddr *)&from_addr, sizeof(from_addr)) < 0) {
+                    ESP_LOGE(TAG, "UDP connect to actual server failed: errno %d", errno);
+                    close(fd);
+                    return ESP_FAIL;
+                }
+                got_reply = true;
+                break;
+            } else {
+                ESP_LOGW(TAG, "Unexpected reply: 0x%08lx from %s:%u, continuing...",
+                         (unsigned long)reply, from_ip, ntohs(from_addr.sin_port));
+            }
         }
 
-        reply = ntohl(reply);
-        if (reply != IPERF3_UDP_CONNECT_REPLY && reply != 0x39383736) {
-            ESP_LOGE(TAG, "UDP connect reply mismatch: 0x%08lx", (unsigned long)reply);
+        /* 清除接收超时 */
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        if (!got_reply) {
+            ESP_LOGE(TAG, "UDP connect reply timeout after %d retries", retry_count);
             close(fd);
             return ESP_FAIL;
         }

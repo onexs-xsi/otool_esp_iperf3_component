@@ -392,10 +392,17 @@ static esp_err_t iperf3_client_run_protocol(iperf3_client_ctx_t *ctx)
             if (test_ran) {
                 iperf3_report_summary(ctx);
             }
+            /* iperf3 协议规范：客户端收到 DISPLAY_RESULTS 后
+             * 需向服务端发送 IPERF_DONE，服务端才会退出主循环。
+             * 不等待服务端发来 IPERF_DONE，那是客户端的职责。 */
+            ESP_LOGI(TAG, "Sending IPERF_DONE to server");
+            iperf3_ctrl_send_state(ctx, IPERF3_IPERF_DONE);
+            done = true;
             break;
 
         case IPERF3_IPERF_DONE:
-            ESP_LOGI(TAG, "State: IPERF_DONE");
+            /* 通常不应由服务端发来，保留作安全回退 */
+            ESP_LOGI(TAG, "State: IPERF_DONE (unexpected from server)");
             done = true;
             break;
 
@@ -404,13 +411,13 @@ static esp_err_t iperf3_client_run_protocol(iperf3_client_ctx_t *ctx)
             return ESP_ERR_INVALID_STATE;
 
         case IPERF3_SERVER_ERROR: {
-            ESP_LOGE(TAG, "Server error");
-            /* 尝试读取错误信息 */
-            char errbuf[256];
-            if (iperf3_json_read(ctx->ctrl_sock, errbuf, sizeof(errbuf),
-                                 IPERF3_CTRL_RECV_TIMEOUT_MS) == ESP_OK) {
-                ESP_LOGE(TAG, "Server error detail: %s", errbuf);
-            }
+            /* 服务端发送：4字节 i_errno (htonl) + 4字节 errno (htonl) */
+            int32_t srv_errno = 0, srv_sys_errno = 0;
+            iperf3_nread(ctx->ctrl_sock, &srv_errno, 4, IPERF3_CTRL_RECV_TIMEOUT_MS);
+            iperf3_nread(ctx->ctrl_sock, &srv_sys_errno, 4, IPERF3_CTRL_RECV_TIMEOUT_MS);
+            ESP_LOGE(TAG, "Server error: i_errno=%ld, errno=%ld",
+                     (long)ntohl((uint32_t)srv_errno),
+                     (long)ntohl((uint32_t)srv_sys_errno));
             return ESP_FAIL;
         }
 
