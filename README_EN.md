@@ -7,7 +7,7 @@
 
 ---
 
-An ESP-IDF component implementing the **iperf3 client protocol** for ESP32-series SoCs.
+An ESP-IDF component implementing the **iperf3 client and server protocols** for ESP32-series SoCs.
 Runs throughput tests against a standard PC `iperf3 -s` server over WiFi (or any TCP/IP interface).
 
 ---
@@ -17,7 +17,7 @@ Runs throughput tests against a standard PC `iperf3 -s` server over WiFi (or any
 - **TCP client** — unlimited throughput, configurable block size
 - **UDP client** — rate-controlled sending with pacing, configurable bitrate
 - **iperf3 protocol compatible** — control channel handshake, JSON parameter exchange, results exchange
-- **Async task** — non-blocking start/stop via FreeRTOS task
+- **Async task** — asynchronous start and stop requests
 - **State callback** — get notified on STARTING / RUNNING / IDLE transitions
 - **Interval reports** — periodic throughput logs (configurable interval)
 - **Summary report** — final transfer / bitrate / loss stats
@@ -49,6 +49,27 @@ dependencies:
   otool_esp_iperf3_component:
     path: components/otool_esp_iperf3_component
 ```
+
+## Server
+
+Start after obtaining a local IPv4 address. The component copies the address. One client or listener runs at a time. A listener accepts successive tests.
+
+```c
+#include "otool_iperf3.h"
+
+esp_err_t start_server(const char *local_ipv4, otool_iperf3_session_id_t *id)
+{
+    otool_iperf3_config_t cfg;
+    otool_iperf3_get_default_config(&cfg, OTOOL_IPERF3_MODE_SERVER);
+    cfg.server_ip = local_ipv4;
+    return otool_iperf3_start(&cfg, id);
+}
+```
+
+- `OTOOL_IPERF3_MODE_SERVER` accepts TCP and UDP. Use `OTOOL_IPERF3_MODE_TCP_SERVER` or `OTOOL_IPERF3_MODE_UDP_SERVER` to restrict data transport. Control always uses TCP. A null address binds all local IPv4 interfaces. Use only on trusted networks because the service has no authentication.
+- Wait for `RUNNING` after task creation. Bind failure returns to `IDLE`. On disconnect call `otool_iperf3_request_stop(id)` and restart with the new address after `IDLE`. Use `otool_iperf3_stop(id)` outside callbacks to wait for shutdown.
+- Port 5201 by default. Supports one timed stream (1–300 seconds), reverse mode with `-R`, and 64-bit UDP counters. Excludes `--bidir`, `-O`, `-n`, `-k`, and parallel streams. TCP chunks are capped at 16 KiB. UDP uses the negotiated datagram length. Try `-l 1400`.
+- `report_callback` receives cumulative bytes, elapsed time, direction, UDP sequence high-water mark, loss, reordering and jitter. Copy fields before returning. Successful result exchange sets `final`. The receiver tracks the latest 64 sequence numbers for duplicate and late datagrams.
 
 ## Quick Start
 
@@ -142,7 +163,7 @@ cfg.user_ctx       = NULL;
 ```c
 typedef struct {
     otool_iperf3_mode_t  mode;               /* TCP/UDP client/server */
-    const char          *server_ip;          /* IPv4 string, e.g. "192.168.1.1" */
+    const char          *server_ip;          /* Remote or local bind IPv4 */
     uint16_t             port;               /* default 5201 */
     uint32_t             duration_sec;       /* test duration */
     uint32_t             report_interval_sec;/* interval report period */
@@ -151,6 +172,7 @@ typedef struct {
     int                  tos;               /* IP TOS/DSCP field */
     otool_iperf3_state_callback_t state_callback;
     void                *user_ctx;
+    otool_iperf3_report_callback_t report_callback;
 } otool_iperf3_config_t;
 ```
 
@@ -160,9 +182,9 @@ typedef struct {
 |----------|-------------|
 | `otool_iperf3_get_default_config(cfg, mode)` | Fill `cfg` with safe defaults for the given mode |
 | `otool_iperf3_validate_config(cfg)` | Validate config; returns error on invalid arguments |
-| `otool_iperf3_start(cfg, &session_id)` | Start async client task; returns session ID |
+| `otool_iperf3_start(cfg, &session_id)` | Start an asynchronous client or server and return its session ID |
 | `otool_iperf3_stop(session_id)` | Request stop and wait for task to finish |
-| `otool_iperf3_is_running()` | Returns `true` while test is active |
+| `otool_iperf3_is_running()` | Returns `true` while the client or listener is active |
 | `otool_iperf3_get_state()` | Returns current `otool_iperf3_state_t` |
 | `otool_iperf3_mode_to_string(mode)` | Human-readable mode name |
 | `otool_iperf3_state_to_string(state)` | Human-readable state name |
@@ -172,8 +194,8 @@ typedef struct {
 | State | Meaning |
 |-------|---------|
 | `OTOOL_IPERF3_STATE_IDLE` | Not running |
-| `OTOOL_IPERF3_STATE_STARTING` | Connecting to server |
-| `OTOOL_IPERF3_STATE_RUNNING` | Data transfer in progress |
+| `OTOOL_IPERF3_STATE_STARTING` | Connecting or binding the listener |
+| `OTOOL_IPERF3_STATE_RUNNING` | Connected client or listening server |
 | `OTOOL_IPERF3_STATE_STOPPING` | Stop requested, draining |
 
 ---
@@ -231,7 +253,6 @@ See [`examples/basic_client/`](examples/basic_client/) for a complete standalone
 
 ## Limitations / Not Yet Implemented
 
-- Server mode (TCP and UDP)
 - IPv6
 - JSON output (`--json`)
 - OpenSSL / authentication

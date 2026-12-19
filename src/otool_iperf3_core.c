@@ -11,25 +11,15 @@
 #include <arpa/inet.h>
 #include <string.h>
 
-#include "esp_log.h"
 #include "sdkconfig.h"
 
-static const char *TAG = "iperf3";
-
-typedef struct {
-    bool running;
-    otool_iperf3_state_t state;
-    otool_iperf3_session_id_t session_id;
-    otool_iperf3_config_t config;
-    iperf3_client_ctx_t *client_ctx;
-} otool_iperf3_runtime_t;
-
-static otool_iperf3_runtime_t s_runtime = {
-    .running = false,
-    .state = OTOOL_IPERF3_STATE_IDLE,
-    .session_id = 0,
-    .client_ctx = NULL,
-};
+// Only the worker releases its context. Stop never waits on a worker-owned object.
+static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+static iperf3_client_ctx_t *session;
+static otool_iperf3_session_id_t last_id;
+static otool_iperf3_state_t state;
+static TaskHandle_t worker;
+static char address[INET_ADDRSTRLEN];
 
 static bool otool_iperf3_mode_is_client(otool_iperf3_mode_t mode)
 {
@@ -39,11 +29,6 @@ static bool otool_iperf3_mode_is_client(otool_iperf3_mode_t mode)
 static bool otool_iperf3_mode_is_udp(otool_iperf3_mode_t mode)
 {
     return mode == OTOOL_IPERF3_MODE_UDP_CLIENT || mode == OTOOL_IPERF3_MODE_UDP_SERVER;
-}
-
-static bool otool_iperf3_mode_is_server(otool_iperf3_mode_t mode)
-{
-    return mode == OTOOL_IPERF3_MODE_TCP_SERVER || mode == OTOOL_IPERF3_MODE_UDP_SERVER;
 }
 
 void otool_iperf3_get_default_config(otool_iperf3_config_t *config, otool_iperf3_mode_t mode)
@@ -66,176 +51,146 @@ void otool_iperf3_get_default_config(otool_iperf3_config_t *config, otool_iperf3
 
 esp_err_t otool_iperf3_validate_config(const otool_iperf3_config_t *config)
 {
-    struct in_addr addr4;
-
-    if (config == NULL) {
+    if (!config || (unsigned)config->mode > OTOOL_IPERF3_MODE_SERVER || !config->port ||
+        !config->duration_sec || !config->report_interval_sec ||
+        config->report_interval_sec > config->duration_sec || !config->buffer_len ||
+        config->buffer_len > 262144 ||
+        (otool_iperf3_mode_is_udp(config->mode) &&
+         (config->buffer_len < 12 || config->buffer_len > 65507)))
         return ESP_ERR_INVALID_ARG;
-    }
 
-    if (config->mode < OTOOL_IPERF3_MODE_TCP_CLIENT || config->mode > OTOOL_IPERF3_MODE_UDP_SERVER) {
+    struct in_addr ip;
+    if ((!config->server_ip && otool_iperf3_mode_is_client(config->mode)) ||
+        (config->server_ip && (strlen(config->server_ip) >= sizeof(address) ||
+                               inet_pton(AF_INET, config->server_ip, &ip) != 1)))
         return ESP_ERR_INVALID_ARG;
-    }
-
-    if (config->port == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    if (config->duration_sec == 0 || config->report_interval_sec == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    if (config->report_interval_sec > config->duration_sec) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    if (config->buffer_len == 0) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    if (otool_iperf3_mode_is_server(config->mode)) {
+#ifndef CONFIG_OTOOL_IPERF3_ENABLE_TCP
+    if (!otool_iperf3_mode_is_udp(config->mode)) return ESP_ERR_NOT_SUPPORTED;
+#endif
+#ifndef CONFIG_OTOOL_IPERF3_ENABLE_UDP
+    if (otool_iperf3_mode_is_udp(config->mode) || config->mode == OTOOL_IPERF3_MODE_SERVER)
         return ESP_ERR_NOT_SUPPORTED;
-    }
-
-    if (otool_iperf3_mode_is_client(config->mode)) {
-        if (config->server_ip == NULL || config->server_ip[0] == '\0') {
-            return ESP_ERR_INVALID_ARG;
-        }
-
-        if (inet_pton(AF_INET, config->server_ip, &addr4) != 1) {
-            return ESP_ERR_INVALID_ARG;
-        }
-    }
-
-    if (config->mode == OTOOL_IPERF3_MODE_TCP_CLIENT && !CONFIG_OTOOL_IPERF3_ENABLE_TCP) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-
-    if (config->mode == OTOOL_IPERF3_MODE_TCP_SERVER && !CONFIG_OTOOL_IPERF3_ENABLE_TCP) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-
-    if (config->mode == OTOOL_IPERF3_MODE_UDP_CLIENT && !CONFIG_OTOOL_IPERF3_ENABLE_UDP) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-
-    if (config->mode == OTOOL_IPERF3_MODE_UDP_SERVER && !CONFIG_OTOOL_IPERF3_ENABLE_UDP) {
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-
+#endif
     return ESP_OK;
 }
 
-/* 客户端任务包装：任务结束后更新 runtime 状态 */
-static void iperf3_client_task_wrapper(void *arg)
+static void notify(iperf3_client_ctx_t *ctx, otool_iperf3_state_t value)
 {
-    iperf3_client_ctx_t *ctx = (iperf3_client_ctx_t *)arg;
-    iperf3_client_task(ctx);
+    if (ctx->config.state_callback)
+        ctx->config.state_callback(ctx->session_id, value, ctx->config.user_ctx);
+}
 
-    /* 任务结束，更新全局状态 */
-    s_runtime.running = false;
-    s_runtime.state = OTOOL_IPERF3_STATE_IDLE;
+void iperf3_mark_running(void)
+{
+    portENTER_CRITICAL(&lock);
+    iperf3_client_ctx_t *ctx = state == OTOOL_IPERF3_STATE_STARTING ? session : NULL;
+    if (ctx) state = OTOOL_IPERF3_STATE_RUNNING;
+    portEXIT_CRITICAL(&lock);
+    if (ctx) notify(ctx, OTOOL_IPERF3_STATE_RUNNING);
+}
 
-    /* 释放上下文 */
-    if (s_runtime.client_ctx == ctx) {
-        iperf3_client_ctx_destroy(ctx);
-        s_runtime.client_ctx = NULL;
+static void run(void *arg)
+{
+    iperf3_client_ctx_t *ctx = arg;
+    portENTER_CRITICAL(&lock);
+    worker = xTaskGetCurrentTaskHandle();
+    portEXIT_CRITICAL(&lock);
+    notify(ctx, OTOOL_IPERF3_STATE_STARTING);
+    if (!ctx->stop_requested) {
+        if (otool_iperf3_mode_is_client(ctx->config.mode)) iperf3_client_task(ctx);
+        else iperf3_server_run(&ctx->config, &ctx->stop_requested, iperf3_mark_running);
     }
-
+    if (ctx->stop_requested) notify(ctx, OTOOL_IPERF3_STATE_STOPPING);
+    // Finish the last callback before stop() can return and its caller
+    // can release user_ctx. A new session cannot overlap this callback.
+    notify(ctx, OTOOL_IPERF3_STATE_IDLE);
+    portENTER_CRITICAL(&lock);
+    worker = NULL;
+    session = NULL;
+    state = OTOOL_IPERF3_STATE_IDLE;
+    portEXIT_CRITICAL(&lock);
+    iperf3_client_ctx_destroy(ctx);
     vTaskDelete(NULL);
 }
 
 esp_err_t otool_iperf3_start(const otool_iperf3_config_t *config, otool_iperf3_session_id_t *session_id)
 {
     esp_err_t ret = otool_iperf3_validate_config(config);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-
-    if (s_runtime.running) {
+    if (ret != ESP_OK) return ret;
+    iperf3_client_ctx_t *ctx = iperf3_client_ctx_create(config, 0);
+    if (!ctx) return ESP_ERR_NO_MEM;
+    portENTER_CRITICAL(&lock);
+    if (session) {
+        portEXIT_CRITICAL(&lock);
+        iperf3_client_ctx_destroy(ctx);
         return ESP_ERR_INVALID_STATE;
     }
-
-    s_runtime.session_id++;
-    s_runtime.config = *config;
-
-    if (session_id != NULL) {
-        *session_id = s_runtime.session_id;
+    if (config->server_ip) {
+        strcpy(address, config->server_ip);
+        ctx->config.server_ip = address;
     }
+    const otool_iperf3_session_id_t id = last_id == INT32_MAX ? 1 : last_id + 1;
+    ctx->session_id = last_id = id;
+    session = ctx;
+    state = OTOOL_IPERF3_STATE_STARTING;
+    portEXIT_CRITICAL(&lock);
 
-    /* 创建客户端上下文 */
-    iperf3_client_ctx_t *ctx = iperf3_client_ctx_create(config, s_runtime.session_id);
-    if (ctx == NULL) {
-        ESP_LOGE(TAG, "Failed to create client context");
+    if (xTaskCreatePinnedToCore(run, "iperf3", IPERF3_CLIENT_TASK_STACK, ctx,
+                                IPERF3_CLIENT_TASK_PRIO, NULL, 0) != pdPASS) {
+        portENTER_CRITICAL(&lock);
+        session = NULL;
+        state = OTOOL_IPERF3_STATE_IDLE;
+        portEXIT_CRITICAL(&lock);
+        iperf3_client_ctx_destroy(ctx);
         return ESP_ERR_NO_MEM;
     }
-
-    s_runtime.client_ctx = ctx;
-    s_runtime.state = OTOOL_IPERF3_STATE_STARTING;
-    s_runtime.running = true;
-
-    /* 启动客户端任务 */
-    BaseType_t xret = xTaskCreate(iperf3_client_task_wrapper,
-                                   "iperf3_client",
-                                   IPERF3_CLIENT_TASK_STACK,
-                                   ctx,
-                                   IPERF3_CLIENT_TASK_PRIO,
-                                   &ctx->task_handle);
-    if (xret != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create client task");
-        s_runtime.running = false;
-        s_runtime.state = OTOOL_IPERF3_STATE_IDLE;
-        iperf3_client_ctx_destroy(ctx);
-        s_runtime.client_ctx = NULL;
-        return ESP_FAIL;
-    }
-
-    s_runtime.state = OTOOL_IPERF3_STATE_RUNNING;
-
-    ESP_LOGI(TAG, "iperf3 %s client started, session=%ld",
-             otool_iperf3_mode_to_string(config->mode),
-             (long)s_runtime.session_id);
+    if (session_id) *session_id = id;
     return ESP_OK;
 }
 
-esp_err_t otool_iperf3_stop(otool_iperf3_session_id_t session_id)
+esp_err_t otool_iperf3_request_stop(otool_iperf3_session_id_t id)
 {
-    if (session_id <= 0) {
-        return ESP_ERR_INVALID_ARG;
+    if (id <= 0) return ESP_ERR_INVALID_ARG;
+    portENTER_CRITICAL(&lock);
+    bool found = session && id == last_id;
+    if (found) {
+        state = OTOOL_IPERF3_STATE_STOPPING;
+        session->stop_requested = true;
     }
+    portEXIT_CRITICAL(&lock);
+    return found ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
 
-    if (!s_runtime.running || session_id != s_runtime.session_id) {
-        return ESP_ERR_INVALID_STATE;
+esp_err_t otool_iperf3_stop(otool_iperf3_session_id_t id)
+{
+    esp_err_t ret = otool_iperf3_request_stop(id);
+    if (ret != ESP_OK) return ret;
+    portENTER_CRITICAL(&lock);
+    bool self = worker == xTaskGetCurrentTaskHandle();
+    portEXIT_CRITICAL(&lock);
+    if (self) return ESP_OK; // A callback cannot join its own task.
+    int64_t deadline = iperf3_time_us() + 15000000;
+    for (;;) {
+        portENTER_CRITICAL(&lock);
+        bool done = !session || id != last_id;
+        portEXIT_CRITICAL(&lock);
+        if (done) return ESP_OK;
+        if (iperf3_time_us() >= deadline) return ESP_ERR_TIMEOUT;
+        vTaskDelay(1);
     }
-
-    iperf3_client_ctx_t *ctx = s_runtime.client_ctx;
-    if (ctx != NULL) {
-        ctx->stop_requested = true;
-        s_runtime.state = OTOOL_IPERF3_STATE_STOPPING;
-        ESP_LOGI(TAG, "Stop requested, waiting for client task...");
-
-        /* 等待任务结束（最多 duration + 5 秒） */
-        uint32_t timeout_ms = (ctx->config.duration_sec + 5) * 1000;
-        if (ctx->done_sem != NULL) {
-            xSemaphoreTake(ctx->done_sem, pdMS_TO_TICKS(timeout_ms));
-        }
-    }
-
-    s_runtime.running = false;
-    s_runtime.state = OTOOL_IPERF3_STATE_IDLE;
-    return ESP_OK;
 }
 
 bool otool_iperf3_is_running(void)
 {
-    if (s_runtime.client_ctx != NULL) {
-        return s_runtime.client_ctx->running;
-    }
-    return s_runtime.running;
+    return otool_iperf3_get_state() != OTOOL_IPERF3_STATE_IDLE;
 }
 
 otool_iperf3_state_t otool_iperf3_get_state(void)
 {
-    return s_runtime.state;
+    portENTER_CRITICAL(&lock);
+    otool_iperf3_state_t value = state;
+    portEXIT_CRITICAL(&lock);
+    return value;
 }
 
 const char *otool_iperf3_mode_to_string(otool_iperf3_mode_t mode)
@@ -249,6 +204,8 @@ const char *otool_iperf3_mode_to_string(otool_iperf3_mode_t mode)
             return "udp-client";
         case OTOOL_IPERF3_MODE_UDP_SERVER:
             return "udp-server";
+        case OTOOL_IPERF3_MODE_SERVER:
+            return "server";
         default:
             return "unknown";
     }

@@ -19,6 +19,8 @@ esp_err_t otool_iperf3_validate_config(const otool_iperf3_config_t *config);
 
 esp_err_t otool_iperf3_start(const otool_iperf3_config_t *config, otool_iperf3_session_id_t *session_id);
 
+esp_err_t otool_iperf3_request_stop(otool_iperf3_session_id_t session_id);
+
 esp_err_t otool_iperf3_stop(otool_iperf3_session_id_t session_id);
 
 bool otool_iperf3_is_running(void);

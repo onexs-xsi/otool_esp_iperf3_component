@@ -19,7 +19,7 @@
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/semphr.h"
+
 
 #include "otool_iperf3.h"
 
@@ -27,34 +27,7 @@
 extern "C" {
 #endif
 
-/* iperf3 协议常量 */
-#define IPERF3_COOKIE_SIZE          37
-#define IPERF3_CTRL_RECV_TIMEOUT_MS 10000
-#define IPERF3_CONNECT_TIMEOUT_MS   5000
-#define IPERF3_JSON_BUF_SIZE        2048
-
-/* 客户端任务配置 */
-#define IPERF3_CLIENT_TASK_STACK    (8 * 1024)
-#define IPERF3_CLIENT_TASK_PRIO     5
-
-/* iperf3 协议状态码（与 upstream 一致） */
-#define IPERF3_TEST_START       1
-#define IPERF3_TEST_RUNNING     2
-#define IPERF3_TEST_END         4
-#define IPERF3_PARAM_EXCHANGE   9
-#define IPERF3_CREATE_STREAMS   10
-#define IPERF3_SERVER_TERMINATE 11
-#define IPERF3_CLIENT_TERMINATE 12
-#define IPERF3_EXCHANGE_RESULTS 13
-#define IPERF3_DISPLAY_RESULTS  14
-#define IPERF3_IPERF_DONE       16
-#define IPERF3_ACCESS_DENIED    (-1)
-#define IPERF3_SERVER_ERROR     (-2)
-
-/* UDP 握手魔数（小端字节序，无需 htonl） */
-#define IPERF3_UDP_CONNECT_MSG          0x36373839u /* "6789" */
-#define IPERF3_UDP_CONNECT_REPLY        0x39383736u /* "9876" */
-#define IPERF3_UDP_CONNECT_REPLY_LEGACY 987654321u
+#include "iperf3_protocol.h"
 
 /* 默认块大小 */
 #define IPERF3_DEFAULT_TCP_BLKSIZE  (16 * 1024)   /* ESP 内存约束上限 */
@@ -79,10 +52,7 @@ typedef struct {
     uint8_t *send_buf;
 
     /* 运行控制 */
-    volatile bool running;
-    volatile bool stop_requested;
-    TaskHandle_t task_handle;
-    SemaphoreHandle_t done_sem;
+    atomic_bool stop_requested;
 
     /* 统计 */
     uint64_t total_bytes;
@@ -166,8 +136,7 @@ void iperf3_report_summary(iperf3_client_ctx_t *ctx);
  * 工具函数
  */
 
-/* 当前微秒时间戳 */
-int64_t iperf3_time_us(void);
+void iperf3_mark_running(void);
 
 /* 带超时的精确读取 n 字节 */
 int iperf3_nread(int fd, void *buf, size_t count, int timeout_ms);

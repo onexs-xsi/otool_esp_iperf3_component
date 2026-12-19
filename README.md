@@ -7,7 +7,7 @@
 
 ---
 
-适用于 ESP32 系列 SoC 的 ESP-IDF **iperf3 客户端协议**组件。
+适用于 ESP32 系列 SoC 的 ESP-IDF **iperf3 客户端和服务端协议**组件。
 通过 WiFi（或任何 TCP/IP 接口）向 PC 端 `iperf3 -s` 服务器发起吞吐量测试。
 
 ---
@@ -17,7 +17,7 @@
 - **TCP 客户端** — 不限速发送，可配置发送块大小
 - **UDP 客户端** — 精确码率控制（pacing），可配置目标带宽
 - **兼容标准 iperf3 协议** — 控制通道握手、JSON 参数交换、结果交换
-- **异步任务** — 基于 FreeRTOS 任务的非阻塞 start/stop
+- **异步任务** — 基于 FreeRTOS 任务的异步启动和停止请求
 - **状态回调** — STARTING / RUNNING / IDLE 状态变化通知
 - **周期报告** — 可配置间隔的吞吐量日志输出
 - **汇总报告** — 测试结束后输出总传输量、码率、丢包率
@@ -49,6 +49,27 @@ dependencies:
   otool_esp_iperf3_component:
     path: components/otool_esp_iperf3_component
 ```
+
+## 服务端
+
+取得本地 IPv4 后调用下例。组件会复制地址。服务端与客户端共用一个任务名额，监听期间可依次接收多次测试。
+
+```c
+#include "otool_iperf3.h"
+
+esp_err_t start_server(const char *local_ipv4, otool_iperf3_session_id_t *id)
+{
+    otool_iperf3_config_t cfg;
+    otool_iperf3_get_default_config(&cfg, OTOOL_IPERF3_MODE_SERVER);
+    cfg.server_ip = local_ipv4;
+    return otool_iperf3_start(&cfg, id);
+}
+```
+
+- `OTOOL_IPERF3_MODE_SERVER` 同时支持 TCP 和 UDP。选择 `OTOOL_IPERF3_MODE_TCP_SERVER` 或 `OTOOL_IPERF3_MODE_UDP_SERVER` 可限制数据协议。控制连接始终使用 TCP。传入空地址指针会绑定所有本地 IPv4 地址。服务无鉴权，仅在可信网络使用。
+- 启动成功表示任务已创建。等待 `RUNNING` 再连接。绑定失败会回到 `IDLE`。网络断开时调用 `otool_iperf3_request_stop(id)`，进入 `IDLE` 后用新地址启动。需要同步等待时，在回调之外调用 `otool_iperf3_stop(id)`。
+- 默认端口 5201。支持单流计时测试（1 至 300 秒）、反向 `-R` 和 UDP 64 位序号。暂不支持 `--bidir`、`-O`、`-n`、`-k` 或并行流。TCP 分块上限 16 KiB。UDP 按协商的报文长度分配内存，建议 `-l 1400`。
+- `report_callback` 收到服务端累计字节、用时、方向、UDP 序号上界、丢包、乱序和抖动。成功交换结果后 `final` 为真。回调返回前复制所需字段。接收端对最近 64 个 UDP 序号去重并修正迟到报文。
 
 ## 快速上手
 
@@ -142,7 +163,7 @@ cfg.user_ctx       = NULL;
 ```c
 typedef struct {
     otool_iperf3_mode_t  mode;               /* 模式：TCP/UDP 客户端/服务端 */
-    const char          *server_ip;          /* 服务器 IPv4 地址，如 "192.168.1.1" */
+    const char          *server_ip;          /* 客户端目标或服务端本地 IPv4 */
     uint16_t             port;               /* 端口，默认 5201 */
     uint32_t             duration_sec;       /* 测试时长（秒） */
     uint32_t             report_interval_sec;/* 周期报告间隔（秒） */
@@ -151,6 +172,7 @@ typedef struct {
     int                  tos;               /* IP TOS/DSCP 字段 */
     otool_iperf3_state_callback_t state_callback; /* 状态变化回调，可为 NULL */
     void                *user_ctx;           /* 传给回调的用户指针 */
+    otool_iperf3_report_callback_t report_callback;
 } otool_iperf3_config_t;
 ```
 
@@ -160,9 +182,9 @@ typedef struct {
 |------|------|
 | `otool_iperf3_get_default_config(cfg, mode)` | 按模式填充安全默认值 |
 | `otool_iperf3_validate_config(cfg)` | 校验配置，参数非法时返回 `ESP_ERR_INVALID_ARG` |
-| `otool_iperf3_start(cfg, &session_id)` | 启动异步客户端任务，返回会话 ID |
+| `otool_iperf3_start(cfg, &session_id)` | 启动异步客户端或服务端任务，返回会话 ID |
 | `otool_iperf3_stop(session_id)` | 请求停止并等待任务退出 |
-| `otool_iperf3_is_running()` | 测试进行中返回 `true` |
+| `otool_iperf3_is_running()` | 客户端或监听服务存活时返回 `true` |
 | `otool_iperf3_get_state()` | 返回当前 `otool_iperf3_state_t` |
 | `otool_iperf3_mode_to_string(mode)` | 模式枚举转可读字符串 |
 | `otool_iperf3_state_to_string(state)` | 状态枚举转可读字符串 |
@@ -172,8 +194,8 @@ typedef struct {
 | 状态 | 含义 |
 |------|------|
 | `OTOOL_IPERF3_STATE_IDLE` | 未运行 |
-| `OTOOL_IPERF3_STATE_STARTING` | 正在连接服务器 |
-| `OTOOL_IPERF3_STATE_RUNNING` | 数据传输进行中 |
+| `OTOOL_IPERF3_STATE_STARTING` | 正在连接或绑定端口 |
+| `OTOOL_IPERF3_STATE_RUNNING` | 客户端已连接或服务端正在监听 |
 | `OTOOL_IPERF3_STATE_STOPPING` | 已请求停止，等待任务退出 |
 
 ---
@@ -231,7 +253,6 @@ typedef struct {
 
 ## 未实现功能
 
-- 服务端模式（TCP / UDP）
 - IPv6 支持
 - JSON 格式输出（`--json`）
 - OpenSSL / 鉴权

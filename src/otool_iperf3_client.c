@@ -41,17 +41,7 @@ iperf3_client_ctx_t *iperf3_client_ctx_create(const otool_iperf3_config_t *confi
     ctx->session_id = session_id;
     ctx->ctrl_sock = -1;
     ctx->data_sock = -1;
-    ctx->running = false;
-    ctx->stop_requested = false;
-    ctx->blksize = 0;
-    ctx->send_buf = NULL;
-    ctx->task_handle = NULL;
-
-    ctx->done_sem = xSemaphoreCreateBinary();
-    if (ctx->done_sem == NULL) {
-        free(ctx);
-        return NULL;
-    }
+    atomic_init(&ctx->stop_requested, false);
 
     return ctx;
 }
@@ -74,11 +64,6 @@ void iperf3_client_ctx_destroy(iperf3_client_ctx_t *ctx)
         free(ctx->send_buf);
         ctx->send_buf = NULL;
     }
-    if (ctx->done_sem != NULL) {
-        vSemaphoreDelete(ctx->done_sem);
-        ctx->done_sem = NULL;
-    }
-
     free(ctx);
 }
 
@@ -443,14 +428,6 @@ void iperf3_client_task(void *arg)
     iperf3_client_ctx_t *ctx = (iperf3_client_ctx_t *)arg;
     esp_err_t ret;
 
-    ctx->running = true;
-
-    /* 通知回调：正在启动 */
-    if (ctx->config.state_callback != NULL) {
-        ctx->config.state_callback(ctx->session_id, OTOOL_IPERF3_STATE_STARTING,
-                                    ctx->config.user_ctx);
-    }
-
     /* 1. 建立控制通道 */
     ret = iperf3_ctrl_connect(ctx);
     if (ret != ESP_OK) {
@@ -458,11 +435,7 @@ void iperf3_client_task(void *arg)
         goto cleanup;
     }
 
-    /* 通知回调：正在运行 */
-    if (ctx->config.state_callback != NULL) {
-        ctx->config.state_callback(ctx->session_id, OTOOL_IPERF3_STATE_RUNNING,
-                                    ctx->config.user_ctx);
-    }
+    iperf3_mark_running();
 
     /* 2. 执行协议状态机 */
     ret = iperf3_client_run_protocol(ctx);
@@ -479,19 +452,6 @@ cleanup:
     if (ctx->ctrl_sock >= 0) {
         close(ctx->ctrl_sock);
         ctx->ctrl_sock = -1;
-    }
-
-    ctx->running = false;
-
-    /* 通知回调：已停止 */
-    if (ctx->config.state_callback != NULL) {
-        ctx->config.state_callback(ctx->session_id, OTOOL_IPERF3_STATE_IDLE,
-                                    ctx->config.user_ctx);
-    }
-
-    /* 释放信号量，通知 stop 等待方 */
-    if (ctx->done_sem != NULL) {
-        xSemaphoreGive(ctx->done_sem);
     }
 
     ESP_LOGI(TAG, "Client task exiting");
